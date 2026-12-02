@@ -11,3 +11,4 @@ httpx
 requests
 pytest
 pytest-asyncio
+email-validator
