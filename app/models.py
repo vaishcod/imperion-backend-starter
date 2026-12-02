@@ -41,16 +41,23 @@ class Tenant(Base):
     )
 
 
+
 class Lead(Base):
     __tablename__ = "leads"
     __table_args__ = (
         UniqueConstraint(
-            "tenant_id", "external_lead_id",
+            "tenant_id",
+            "external_lead_id",
             name="uq_leads_tenant_external_id",
         ),
         UniqueConstraint("tenant_id", "id", name="uq_leads_tenant_id_id"),
         Index("ix_leads_tenant_status", "tenant_id", "status"),
         Index("ix_leads_created_at", "created_at"),
+        Index(
+            "ix_leads_qualification_recovery",
+            "qualification_status",
+            "qualification_available_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -70,6 +77,25 @@ class Lead(Base):
     status: Mapped[str] = mapped_column(
         String(50), nullable=False, default="INGESTED"
     )
+
+    qualification_status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="PENDING"
+    )
+    qualification_locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    qualification_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    qualification_available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    qualification_correlation_id: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -83,7 +109,8 @@ class QualificationResult(Base):
     __tablename__ = "qualification_results"
     __table_args__ = (
         UniqueConstraint(
-            "tenant_id", "lead_id",
+            "tenant_id",
+            "lead_id",
             name="uq_qualification_tenant_lead",
         ),
         ForeignKeyConstraint(
@@ -149,8 +176,10 @@ class OutboxEvent(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(),
-        onupdate=func.now(), nullable=False
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
     )
 
 
@@ -164,7 +193,9 @@ class DeliveryAttempt(Base):
             name="fk_attempt_tenant_outbox",
         ),
         UniqueConstraint(
-            "tenant_id", "outbox_event_id", "attempt_number",
+            "tenant_id",
+            "outbox_event_id",
+            "attempt_number",
             name="uq_delivery_attempt_number",
         ),
         Index("ix_delivery_attempts_created", "created_at"),
@@ -210,4 +241,41 @@ class LeadNote(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
-    lead: Mapped["Lead"] = relationship("Lead", back_populates="notes")
+    lead: Mapped["Lead"] = relationship(
+        "Lead", back_populates="notes"
+    )
+
+
+class WebhookIdempotency(Base):
+    __tablename__ = "webhook_idempotency"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "idempotency_key",
+            name="uq_webhook_idempotency_tenant_key",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "lead_id"],
+            ["leads.tenant_id", "leads.id"],
+            ondelete="CASCADE",
+            name="fk_webhook_idempotency_tenant_lead",
+        ),
+        Index("ix_webhook_idempotency_created_at", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    lead_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
