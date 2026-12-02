@@ -9,12 +9,18 @@ import uuid
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
-from sqlalchemy import select, text
+from sqlalchemy import select, text, desc
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
 from app.database import AsyncSessionLocal, engine, set_tenant_context
-from app.models import Tenant, Lead, WebhookIdempotency
+from app.models import(
+    Tenant,
+    Lead,
+    WebhookIdempotency,
+    QualificationResult,
+    OutboxEvent,
+)
 from app.schemas import LeadWebhook
 from app.celery_app import celery_app
 from app.tasks import qualify_lead
@@ -299,3 +305,304 @@ async def ingest_lead(
             "qualification_enqueued": qualification_enqueued,
         },
     )
+
+
+# ---------------------------------------------------------
+# TENANT AUTHENTICATION
+# ---------------------------------------------------------
+
+async def authenticate_tenant(api_key: str):
+    if not api_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Tenant API key required",
+        )
+
+    supplied_hash = hashlib.sha256(
+        api_key.encode("utf-8")
+    ).hexdigest()
+
+    async with AsyncSessionLocal() as session:
+        tenants = (
+            await session.scalars(
+                select(Tenant).where(
+                    Tenant.is_active.is_(True),
+                    Tenant.api_key_hash.is_not(None),
+                )
+            )
+        ).all()
+
+        for tenant in tenants:
+            if hmac.compare_digest(
+                tenant.api_key_hash,
+                supplied_hash,
+            ):
+                return tenant.id
+
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid tenant API key",
+    )
+
+
+# ---------------------------------------------------------
+# GET TENANT LEADS
+# ---------------------------------------------------------
+
+@app.get("/v1/leads")
+async def list_leads(
+    request: Request,
+    x_tenant_api_key: str = Header(default=""),
+    status: str | None = None,
+    tier: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+):
+    tenant_id = await authenticate_tenant(x_tenant_api_key)
+
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid pagination parameters",
+        )
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_id)
+
+            query = (
+                select(Lead, QualificationResult)
+                .outerjoin(
+                    QualificationResult,
+                    (
+                        (QualificationResult.lead_id == Lead.id)
+                        & (
+                            QualificationResult.tenant_id
+                            == Lead.tenant_id
+                        )
+                    ),
+                )
+                .where(Lead.tenant_id == tenant_id)
+            )
+
+            if status:
+                query = query.where(Lead.status == status)
+
+            if tier:
+                query = query.where(
+                    QualificationResult.tier == tier.upper()
+                )
+
+            query = (
+                query
+                .order_by(desc(Lead.created_at))
+                .limit(limit)
+                .offset(offset)
+            )
+
+            rows = (await session.execute(query)).all()
+
+            return {
+                "items": [
+                    {
+                        "id": str(lead.id),
+                        "external_lead_id": lead.external_lead_id,
+                        "name": lead.name,
+                        "email": lead.email,
+                        "company": lead.company,
+                        "status": lead.status,
+                        "qualification_status": lead.qualification_status,
+                        "score": result.score if result else None,
+                        "tier": result.tier if result else None,
+                        "intent_category": (
+                            result.intent_category if result else None
+                        ),
+                        "created_at": lead.created_at.isoformat(),
+                    }
+                    for lead, result in rows
+                ],
+                "limit": limit,
+                "offset": offset,
+            }
+
+
+# ---------------------------------------------------------
+# GET SINGLE TENANT LEAD
+# ---------------------------------------------------------
+
+@app.get("/v1/leads/{lead_id}")
+async def get_lead(
+    lead_id: uuid.UUID,
+    x_tenant_api_key: str = Header(default=""),
+):
+    tenant_id = await authenticate_tenant(x_tenant_api_key)
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_id)
+
+            row = await session.execute(
+                select(Lead, QualificationResult)
+                .outerjoin(
+                    QualificationResult,
+                    (
+                        (QualificationResult.lead_id == Lead.id)
+                        & (
+                            QualificationResult.tenant_id
+                            == Lead.tenant_id
+                        )
+                    ),
+                )
+                .where(
+                    Lead.id == lead_id,
+                    Lead.tenant_id == tenant_id,
+                )
+            )
+
+            result = row.first()
+
+            if not result:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Lead not found",
+                )
+
+            lead, qualification = result
+
+            return {
+                "id": str(lead.id),
+                "external_lead_id": lead.external_lead_id,
+                "name": lead.name,
+                "email": lead.email,
+                "company": lead.company,
+                "message": lead.message,
+                "status": lead.status,
+                "qualification_status": lead.qualification_status,
+                "qualification": (
+                    {
+                        "score": qualification.score,
+                        "tier": qualification.tier,
+                        "intent_category": qualification.intent_category,
+                        "reasoning": qualification.reasoning,
+                    }
+                    if qualification
+                    else None
+                ),
+                "created_at": lead.created_at.isoformat(),
+            }
+
+
+# ---------------------------------------------------------
+# REPLAY FAILED CRM DELIVERY
+# ---------------------------------------------------------
+
+@app.post("/v1/leads/{lead_id}/replay")
+async def replay_lead(
+    lead_id: uuid.UUID,
+    x_tenant_api_key: str = Header(default=""),
+):
+    tenant_id = await authenticate_tenant(x_tenant_api_key)
+
+    async with AsyncSessionLocal() as session:
+        async with session.begin():
+            await set_tenant_context(session, tenant_id)
+
+            lead = await session.scalar(
+                select(Lead)
+                .where(
+                    Lead.id == lead_id,
+                    Lead.tenant_id == tenant_id,
+                )
+                .with_for_update()
+            )
+
+            if not lead:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Lead not found",
+                )
+
+            failed_event = await session.scalar(
+                select(OutboxEvent)
+                .where(
+                    OutboxEvent.tenant_id == tenant_id,
+                    OutboxEvent.lead_id == lead_id,
+                    OutboxEvent.status == "FAILED_PERMANENT",
+                )
+                .order_by(desc(OutboxEvent.created_at))
+                .with_for_update()
+            )
+
+            if not failed_event:
+                raise HTTPException(
+                    status_code=409,
+                    detail="No permanently failed CRM delivery to replay",
+                )
+
+            # Prevent replay when another delivery is already pending.
+            pending_event = await session.scalar(
+                select(OutboxEvent.id)
+                .where(
+                    OutboxEvent.tenant_id == tenant_id,
+                    OutboxEvent.lead_id == lead_id,
+                    OutboxEvent.status.in_(
+                        ["DISPATCH_PENDING", "RETRY", "SENDING"]
+                    ),
+                )
+                .limit(1)
+            )
+
+            if pending_event:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A CRM delivery is already pending",
+                )
+
+            new_event = OutboxEvent(
+                tenant_id=tenant_id,
+                lead_id=lead_id,
+                event_type=failed_event.event_type,
+                payload=failed_event.payload,
+                status="DISPATCH_PENDING",
+            )
+
+            session.add(new_event)
+            await session.flush()
+
+            event_id = str(new_event.id)
+            correlation_id = (
+                lead.qualification_correlation_id
+                or request_correlation_id()
+            )
+
+    try:
+        from app.tasks import dispatch_crm
+
+        dispatch_crm.delay(
+            str(tenant_id),
+            event_id,
+            correlation_id,
+        )
+    except Exception:
+        logger.exception(
+            "crm_replay_enqueue_failed",
+            extra={
+                "tenant_id": str(tenant_id),
+                "lead_id": str(lead_id),
+            },
+        )
+
+        # The new outbox event remains recoverable by Beat.
+        return {
+            "status": "queued_for_recovery",
+            "event_id": event_id,
+        }
+
+    return {
+        "status": "replay_accepted",
+        "event_id": event_id,
+    }
+
+
+def request_correlation_id():
+    return str(uuid.uuid4())
