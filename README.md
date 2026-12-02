@@ -1,8 +1,6 @@
 # Imperion Data Systems — Backend Engineering Intern Technical Assessment
 
-**Duration:** 72 Hours from Receipt  
-**Submission Format:** Private GitHub Repository (preserving full `.git` history)  
-**Primary Stack:** Python 3.11+, FastAPI, PostgreSQL 15+ (Async SQLAlchemy 2.0 + Alembic), Redis, Celery, Docker Compose
+
 
 ---
 
