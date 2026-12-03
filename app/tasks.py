@@ -382,6 +382,8 @@ async def qualify_async(tenant_id, lead_id, correlation_id):
     name="app.tasks.qualify_lead",
     acks_late=True,
     max_retries=5,
+    soft_time_limit=60,
+    time_limit=90,
 )
 def qualify_lead(self, tenant_id, lead_id, correlation_id=""):
 
@@ -613,6 +615,8 @@ async def deliver_async(tenant_id, event_id, correlation_id):
     name="app.tasks.dispatch_crm",
     acks_late=True,
     max_retries=5,
+    soft_time_limit=60,
+    time_limit=90,
 )
 def dispatch_crm(self, tenant_id, event_id, correlation_id=""):
 
