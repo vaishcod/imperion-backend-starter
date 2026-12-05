@@ -1,0 +1,3 @@
+-r requirements.txt
+# Only for running without Docker: an in-process Redis-compatible server.
+fakeredis[lua]==2.41.0
